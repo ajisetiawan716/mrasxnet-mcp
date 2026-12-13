@@ -29,14 +29,19 @@ import (
 // ============================================================================
 
 type Config struct {
-	ListenAddr      string
-	MCPAPIKey       string
-	AllowedDirs     []string
-	TelegramToken   string
-	TelegramChatID  int64
-	ApprovalTimeout time.Duration
-	CommandTimeout  time.Duration
-	MaxOutputChars  int
+	ServerName       string
+	ListenAddr       string
+	MCPAPIKey        string
+	AllowedDirs      []string
+	DefaultWorkdir   string
+	ExtraSafeBins    map[string]bool
+	ExtraSafeScripts map[string]bool
+	SmokeTestCmd     string
+	TelegramToken    string
+	TelegramChatID   int64
+	ApprovalTimeout  time.Duration
+	CommandTimeout   time.Duration
+	MaxOutputChars   int
 }
 
 var (
@@ -47,12 +52,31 @@ var (
 )
 
 func loadConfig() Config {
-	dirsEnv := getEnv("ALLOWED_DIRS", "/root/ymusic,/root/bt-receiver")
+	dirsEnv := getEnv("ALLOWED_DIRS", "/opt/workspace")
 	var dirs []string
 	for _, d := range strings.Split(dirsEnv, ",") {
 		cleaned := filepath.Clean(strings.TrimSpace(d))
 		if cleaned != "" && cleaned != "." && cleaned != "/" {
 			dirs = append(dirs, cleaned)
+		}
+	}
+	if len(dirs) == 0 {
+		dirs = []string{"/opt/workspace"}
+	}
+
+	defaultWorkdir := filepath.Clean(getEnv("DEFAULT_WORKDIR", dirs[0]))
+
+	extraBins := make(map[string]bool)
+	for _, b := range strings.Split(getEnv("EXTRA_SAFE_BINS", ""), ",") {
+		if trimmed := strings.TrimSpace(b); trimmed != "" {
+			extraBins[trimmed] = true
+		}
+	}
+
+	extraScripts := make(map[string]bool)
+	for _, s := range strings.Split(getEnv("EXTRA_SAFE_SCRIPTS", ""), ",") {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			extraScripts[filepath.Clean(trimmed)] = true
 		}
 	}
 
@@ -62,15 +86,35 @@ func loadConfig() Config {
 		log.Fatal("FATAL: MCP_API_KEY wajib diisi via environment variable")
 	}
 
+	approvalSec, err := strconv.Atoi(getEnv("APPROVAL_TIMEOUT_SEC", "60"))
+	if err != nil || approvalSec <= 0 {
+		approvalSec = 60
+	}
+
+	cmdSec, err := strconv.Atoi(getEnv("COMMAND_TIMEOUT_SEC", "45"))
+	if err != nil || cmdSec <= 0 {
+		cmdSec = 45
+	}
+
+	maxChars, err := strconv.Atoi(getEnv("MAX_OUTPUT_CHARS", "7500"))
+	if err != nil || maxChars < 1000 {
+		maxChars = 7500
+	}
+
 	return Config{
-		ListenAddr:      getEnv("MCP_LISTEN_ADDR", "127.0.0.1:8787"),
-		MCPAPIKey:       apiKey,
-		AllowedDirs:     dirs,
-		TelegramToken:   getEnv("TELEGRAM_BOT_TOKEN", ""),
-		TelegramChatID:  chatID,
-		ApprovalTimeout: 60 * time.Second,
-		CommandTimeout:  45 * time.Second,
-		MaxOutputChars:  7500, // Lebih hemat token agar konteks LobeChat tetap cepat
+		ServerName:       getEnv("MCP_SERVER_NAME", "openwrt-mcp-server"),
+		ListenAddr:       getEnv("MCP_LISTEN_ADDR", "127.0.0.1:8787"),
+		MCPAPIKey:        apiKey,
+		AllowedDirs:      dirs,
+		DefaultWorkdir:   defaultWorkdir,
+		ExtraSafeBins:    extraBins,
+		ExtraSafeScripts: extraScripts,
+		SmokeTestCmd:     getEnv("SMOKE_TEST_CMD", ""),
+		TelegramToken:    getEnv("TELEGRAM_BOT_TOKEN", ""),
+		TelegramChatID:   chatID,
+		ApprovalTimeout:  time.Duration(approvalSec) * time.Second,
+		CommandTimeout:   time.Duration(cmdSec) * time.Second,
+		MaxOutputChars:   maxChars,
 	}
 }
 
@@ -135,7 +179,7 @@ func validatePathInWorkspace(rawPath string) (string, error) {
 	}
 	cleaned := filepath.Clean(rawPath)
 	if !filepath.IsAbs(cleaned) {
-		return "", errors.New("path harus berupa path absolut (misal /root/ymusic/HANDOFF.md)")
+		return "", fmt.Errorf("path harus berupa path absolut (misal %s/README.md)", cfg.DefaultWorkdir)
 	}
 
 	evalTarget := cleaned
@@ -175,7 +219,7 @@ func sanitizedEnv() []string {
 	return clean
 }
 
-// Whitelist perintah baca/dev rutin (git commit & push DIKUNCI ke Telegram approval)
+// Whitelist perintah baca/dev rutin (git commit & push dikunci ke Telegram approval)
 func isSafeCommand(cmd string) (bool, string) {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
@@ -191,6 +235,10 @@ func isSafeCommand(cmd string) (bool, string) {
 	fields := strings.Fields(trimmed)
 	bin := fields[0]
 
+	if cfg.ExtraSafeBins[bin] {
+		return true, ""
+	}
+
 	switch bin {
 	case "ls", "cat", "head", "tail", "grep", "egrep", "rg", "find", "wc", "stat", "file", "du", "df", "free", "uptime", "uname", "ps", "pwd":
 		return true, ""
@@ -198,7 +246,6 @@ func isSafeCommand(cmd string) (bool, string) {
 		if len(fields) < 2 {
 			return false, "subcommand git diperlukan"
 		}
-		// Sengaja hanya izinkan operasi baca & staging; commit/push wajib approval fisik via Telegram
 		allowedGit := map[string]bool{
 			"status": true, "diff": true, "log": true, "branch": true,
 			"show": true, "rev-parse": true, "add": true,
@@ -206,17 +253,17 @@ func isSafeCommand(cmd string) (bool, string) {
 		if allowedGit[fields[1]] {
 			return true, ""
 		}
-		return false, fmt.Sprintf("git %s memerlukan approval via run_privileged_command setelah uji fisik selesai", fields[1])
+		return false, fmt.Sprintf("git %s memerlukan approval via run_privileged_command", fields[1])
 	case "docker":
 		if len(fields) >= 2 && (fields[1] == "ps" || fields[1] == "logs" || fields[1] == "stats" || fields[1] == "inspect") {
 			return true, ""
 		}
 		return false, "mutasi container docker memerlukan run_privileged_command"
-	case "python3":
-		if len(fields) >= 2 && fields[1] == "/root/bin/handoff.py" {
+	case "python3", "python", "sh", "bash":
+		if len(fields) >= 2 && cfg.ExtraSafeScripts[filepath.Clean(fields[1])] {
 			return true, ""
 		}
-		return false, "gunakan tool run_project_check untuk py_compile/test, atau run_privileged_command"
+		return false, "gunakan run_project_check untuk pengujian kode, atau run_privileged_command untuk eksekusi skrip"
 	default:
 		return false, fmt.Sprintf("perintah '%s' tidak ada dalam whitelist aman; gunakan run_privileged_command", bin)
 	}
@@ -266,7 +313,7 @@ func runShell(ctx context.Context, command, workdir string) (string, int) {
 }
 
 // ============================================================================
-// NATIVE GO HELPERS (CEPAT TANPA SPAWN SHELL BERULANG)
+// NATIVE GO HELPERS (PENCARIAN & AUTO-DETECT CHECKS)
 // ============================================================================
 
 func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, maxResults int) (string, error) {
@@ -284,7 +331,7 @@ func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, 
 	}
 
 	skipDirs := map[string]bool{
-		".git": true, "__pycache__": true, "node_modules": true, ".venv": true, "venv": true,
+		".git": true, "__pycache__": true, "node_modules": true, ".venv": true, "venv": true, "vendor": true,
 	}
 
 	var results []string
@@ -305,7 +352,7 @@ func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, 
 		}
 
 		info, infoErr := d.Info()
-		if infoErr != nil || info.Size() > 512*1024 { // Lewati file biner/log raksasa >512KB
+		if infoErr != nil || info.Size() > 512*1024 {
 			return nil
 		}
 
@@ -320,7 +367,7 @@ func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, 
 		for scanner.Scan() {
 			lineNum++
 			line := scanner.Text()
-			if strings.ContainsRune(line, '\x00') { // Lewati file biner
+			if strings.ContainsRune(line, '\x00') {
 				break
 			}
 
@@ -361,6 +408,11 @@ func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, 
 	return header + ":\n" + strings.Join(results, "\n"), nil
 }
 
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
 func runProjectCheckNative(ctx context.Context, projectDir, checkType, targetFile string) (string, int) {
 	switch checkType {
 	case "syntax":
@@ -369,28 +421,58 @@ func runProjectCheckNative(ctx context.Context, projectDir, checkType, targetFil
 			if err != nil {
 				return err.Error(), 1
 			}
-			cmd := fmt.Sprintf("python3 -m py_compile %q && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			ext := filepath.Ext(validFile)
+			var cmd string
+			switch ext {
+			case ".py":
+				cmd = fmt.Sprintf("python3 -m py_compile %q && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			case ".sh":
+				cmd = fmt.Sprintf("sh -n %q && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			case ".js", ".mjs", ".cjs":
+				cmd = fmt.Sprintf("node --check %q && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			case ".go":
+				cmd = fmt.Sprintf("gofmt -e %q >/dev/null && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			default:
+				return fmt.Sprintf("Ekstensi '%s' tidak memiliki checker sintaks spesifik.", ext), 0
+			}
 			return runShell(ctx, cmd, projectDir)
 		}
-		cmd := "find . -maxdepth 3 -name '*.py' ! -path './.git/*' -exec python3 -m py_compile {} + && echo 'ALL_PYTHON_SYNTAX_OK'"
+
+		// Auto-detect bahasa proyek di projectDir
+		if fileExists(filepath.Join(projectDir, "go.mod")) {
+			return runShell(ctx, "go vet ./... && echo 'GO_SYNTAX_OK'", projectDir)
+		}
+		cmd := "if find . -maxdepth 3 -name '*.py' ! -path './.git/*' | grep -q .; then " +
+			"find . -maxdepth 3 -name '*.py' ! -path './.git/*' -exec python3 -m py_compile {} + && echo 'PYTHON_SYNTAX_OK'; " +
+			"elif find . -maxdepth 2 -name '*.sh' ! -path './.git/*' | grep -q .; then " +
+			"find . -maxdepth 2 -name '*.sh' ! -path './.git/*' -exec sh -n {} + && echo 'SHELL_SYNTAX_OK'; " +
+			"else echo 'Tidak ada file .py/.sh/go.mod yang terdeteksi untuk syntax check'; fi"
 		return runShell(ctx, cmd, projectDir)
 
 	case "smoke":
-		smokeScript := filepath.Join(projectDir, "test_smoke.sh")
-		if _, err := os.Stat(smokeScript); err != nil {
-			return fmt.Sprintf("Skrip %s tidak ditemukan di proyek ini.", smokeScript), 1
+		if cfg.SmokeTestCmd != "" {
+			return runShell(ctx, cfg.SmokeTestCmd, projectDir)
 		}
-		// Jalankan smoke test dan ringkas baris hasil Pass/Fail sesuai aturan Tubify
-		cmd := "bash ./test_smoke.sh 2>&1 | grep -E 'Pass:|Fail:|❌|✅|TOTAL|pass|fail' || true"
-		return runShell(ctx, cmd, projectDir)
+		for _, candidate := range []string{"test_smoke.sh", "smoke_test.sh"} {
+			if fileExists(filepath.Join(projectDir, candidate)) {
+				cmd := fmt.Sprintf("bash ./%s 2>&1 | grep -E 'Pass:|Fail:|❌|✅|TOTAL|pass|fail' || true", candidate)
+				return runShell(ctx, cmd, projectDir)
+			}
+		}
+		return "Tidak ditemukan skrip test_smoke.sh / smoke_test.sh (atau set SMOKE_TEST_CMD di env).", 1
 
 	case "unit":
-		testsDir := filepath.Join(projectDir, "tests")
-		if _, err := os.Stat(testsDir); err != nil {
-			return fmt.Sprintf("Direktori %s tidak ditemukan.", testsDir), 1
+		if fileExists(filepath.Join(projectDir, "go.mod")) {
+			return runShell(ctx, "go test ./...", projectDir)
 		}
-		cmd := "python3 -m unittest discover -s tests -v"
-		return runShell(ctx, cmd, projectDir)
+		if fileExists(filepath.Join(projectDir, "package.json")) {
+			return runShell(ctx, "npm test", projectDir)
+		}
+		if fileExists(filepath.Join(projectDir, "tests")) {
+			cmd := "if command -v pytest >/dev/null 2>&1; then pytest -q; else python3 -m unittest discover -s tests -v; fi"
+			return runShell(ctx, cmd, projectDir)
+		}
+		return "Tidak ditemukan suite unit test (go.mod, package.json, atau direktori tests/).", 1
 
 	default:
 		return "check_type harus salah satu dari: 'syntax', 'smoke', atau 'unit'", 1
@@ -447,7 +529,7 @@ func tgAPICall(method string, payload interface{}) ([]byte, error) {
 
 func startTelegramPoller() {
 	if cfg.TelegramToken == "" || cfg.TelegramChatID == 0 {
-		log.Println("PERINGATAN: TELEGRAM_BOT_TOKEN atau TELEGRAM_CHAT_ID kosong. Tool run_privileged_command akan selalu menolak permintaan.")
+		log.Println("INFO: TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID belum diisi. Mode read-only aktif (run_privileged_command dinonaktifkan).")
 		return
 	}
 
@@ -539,7 +621,7 @@ func startTelegramPoller() {
 
 func requestTelegramApproval(ctx context.Context, command, reason, workdir string) (bool, error) {
 	if cfg.TelegramToken == "" || cfg.TelegramChatID == 0 {
-		return false, errors.New("approval Telegram belum dikonfigurasi pada server")
+		return false, errors.New("approval Telegram belum dikonfigurasi pada server (/etc/mcp-server.env)")
 	}
 
 	b := make([]byte, 6)
@@ -558,14 +640,16 @@ func requestTelegramApproval(ctx context.Context, command, reason, workdir strin
 	}()
 
 	msgText := fmt.Sprintf(
-		"🔐 *Permintaan Eksekusi Privileged MCP*\n\n"+
+		"🔐 *Permintaan Eksekusi Privileged (%s)*\n\n"+
 			"*Alasan AI:* %s\n"+
 			"*Direktori:* `%s`\n"+
 			"*Perintah:*\n```sh\n%s\n```\n"+
-			"_Berlaku 60 detik._",
+			"_Berlaku %d detik._",
+		escapeMarkdown(cfg.ServerName),
 		escapeMarkdown(reason),
 		workdir,
 		command,
+		int(cfg.ApprovalTimeout.Seconds()),
 	)
 
 	_, err := tgAPICall("sendMessage", map[string]interface{}{
@@ -589,7 +673,7 @@ func requestTelegramApproval(ctx context.Context, command, reason, workdir strin
 	case decision := <-ch:
 		return decision, nil
 	case <-time.After(cfg.ApprovalTimeout):
-		return false, errors.New("waktu persetujuan Telegram habis (timeout 60 detik)")
+		return false, fmt.Errorf("waktu persetujuan Telegram habis (timeout %d detik)", int(cfg.ApprovalTimeout.Seconds()))
 	case <-ctx.Done():
 		return false, errors.New("request dibatalkan oleh MCP client")
 	}
@@ -601,24 +685,25 @@ func escapeMarkdown(s string) string {
 }
 
 // ============================================================================
-// IMPLEMENTASI 6 TOOL MCP (TEROPTIMASI)
+// DEFINISI & EKSEKUSI TOOL MCP
 // ============================================================================
 
 func getToolDefinitions() []ToolDefinition {
+	allowedStr := strings.Join(cfg.AllowedDirs, ", ")
 	return []ToolDefinition{
 		{
 			Name:        "read_project_file",
-			Description: "Membaca isi file proyek di workspace (/root/ymusic atau /root/bt-receiver). WAJIB gunakan start_line & end_line untuk file besar (>250 baris) agar cepat dan hemat token.",
+			Description: fmt.Sprintf("Membaca isi file di dalam workspace yang diizinkan (%s). Gunakan start_line & end_line untuk file besar (>250 baris) agar hemat token.", allowedStr),
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"path": map[string]interface{}{
 						"type":        "string",
-						"description": "Path absolut file (contoh: /root/ymusic/HANDOFF.md)",
+						"description": fmt.Sprintf("Path absolut file (contoh: %s/README.md)", cfg.DefaultWorkdir),
 					},
 					"start_line": map[string]interface{}{
 						"type":        "integer",
-						"description": "Baris awal mulai dari 1 (sangat disarankan untuk file besar)",
+						"description": "Baris awal mulai dari 1 (disarankan untuk file besar)",
 					},
 					"end_line": map[string]interface{}{
 						"type":        "integer",
@@ -630,17 +715,17 @@ func getToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "search_project",
-			Description: "Mencari nama fungsi, variabel, route, atau teks di seluruh file proyek secara instan dalam satu panggilan tanpa perlu membaca file satu per satu.",
+			Description: "Mencari nama fungsi, variabel, route, atau teks di seluruh file proyek secara instan dalam satu panggilan.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"query": map[string]interface{}{
 						"type":        "string",
-						"description": "Teks atau pola regex yang dicari (misal: '_AgentSession' atau '/api/bt/')",
+						"description": "Teks atau pola regex yang dicari",
 					},
 					"workdir": map[string]interface{}{
 						"type":        "string",
-						"description": "Direktori proyek (default: /root/ymusic)",
+						"description": fmt.Sprintf("Direktori proyek (default: %s)", cfg.DefaultWorkdir),
 					},
 					"is_regex": map[string]interface{}{
 						"type":        "boolean",
@@ -648,7 +733,7 @@ func getToolDefinitions() []ToolDefinition {
 					},
 					"ext": map[string]interface{}{
 						"type":        "string",
-						"description": "Filter akhiran file opsional (contoh: '.py', '.js', '.html')",
+						"description": "Filter akhiran file opsional (contoh: '.py', '.go', '.js')",
 					},
 				},
 				"required": []string{"query"},
@@ -656,7 +741,7 @@ func getToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "write_or_patch_file",
-			Description: "Menulis file baru atau menerapkan patch (search & replace) pada file di workspace. Gunakan mode='patch' untuk mengedit sebagian kode agar jauh lebih cepat daripada overwrite.",
+			Description: "Menulis file baru atau menerapkan patch (search & replace) pada file di workspace. Gunakan mode='patch' untuk mengedit sebagian kode agar lebih cepat daripada overwrite.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -687,22 +772,22 @@ func getToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "run_project_check",
-			Description: "Menjalankan pengujian proyek secara otomatis tanpa perlu approval Telegram: 'syntax' (py_compile), 'smoke' (test_smoke.sh ringkas Pass/Fail), atau 'unit' (unittest tests/).",
+			Description: "Menjalankan pengujian proyek otomatis tanpa approval Telegram: 'syntax' (py_compile/go vet/sh -n), 'smoke' (smoke test), atau 'unit' (unit test).",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
 					"check_type": map[string]interface{}{
 						"type":        "string",
 						"enum":        []string{"syntax", "smoke", "unit"},
-						"description": "Jenis pengecekan: 'syntax' untuk py_compile, 'smoke' untuk test_smoke.sh, 'unit' untuk unittest",
+						"description": "Jenis pengecekan: 'syntax', 'smoke', atau 'unit'",
 					},
 					"workdir": map[string]interface{}{
 						"type":        "string",
-						"description": "Direktori proyek (default: /root/ymusic)",
+						"description": fmt.Sprintf("Direktori proyek (default: %s)", cfg.DefaultWorkdir),
 					},
 					"target_file": map[string]interface{}{
 						"type":        "string",
-						"description": "Path absolut file Python tertentu jika check_type='syntax' (opsional)",
+						"description": "Path absolut file spesifik jika check_type='syntax' (opsional)",
 					},
 				},
 				"required": []string{"check_type"},
@@ -710,7 +795,7 @@ func getToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "run_safe_command",
-			Description: "Menjalankan perintah baca/dev aman secara langsung (git status/diff/log/add, docker ps/logs, ls, free, ps, dan python3 /root/bin/handoff.py). Catatan: git commit & push wajib memakai run_privileged_command.",
+			Description: "Menjalankan perintah baca/dev aman secara langsung (git status/diff/log/add, docker ps/logs, ls, free, ps, serta binary/skrip tambahan di whitelist). Catatan: git commit & push wajib memakai run_privileged_command.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -720,7 +805,7 @@ func getToolDefinitions() []ToolDefinition {
 					},
 					"workdir": map[string]interface{}{
 						"type":        "string",
-						"description": "Direktori kerja absolut di dalam workspace (default: /root/ymusic)",
+						"description": fmt.Sprintf("Direktori kerja absolut (default: %s)", cfg.DefaultWorkdir),
 					},
 				},
 				"required": []string{"command"},
@@ -742,7 +827,7 @@ func getToolDefinitions() []ToolDefinition {
 					},
 					"workdir": map[string]interface{}{
 						"type":        "string",
-						"description": "Direktori kerja (default: /root/ymusic)",
+						"description": fmt.Sprintf("Direktori kerja (default: %s)", cfg.DefaultWorkdir),
 					},
 				},
 				"required": []string{"command", "reason"},
@@ -811,7 +896,7 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 		if strings.TrimSpace(args.Query) == "" {
 			return errResult("query tidak boleh kosong")
 		}
-		workdir := "/root/ymusic"
+		workdir := cfg.DefaultWorkdir
 		if args.Workdir != "" {
 			validDir, err := validatePathInWorkspace(args.Workdir)
 			if err != nil {
@@ -887,7 +972,7 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			return errResult("Argumen JSON tidak valid: " + err.Error())
 		}
-		workdir := "/root/ymusic"
+		workdir := cfg.DefaultWorkdir
 		if args.Workdir != "" {
 			validDir, err := validatePathInWorkspace(args.Workdir)
 			if err != nil {
@@ -911,7 +996,7 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 		if err := json.Unmarshal(params.Arguments, &args); err != nil {
 			return errResult("Argumen JSON tidak valid: " + err.Error())
 		}
-		workdir := "/root/ymusic"
+		workdir := cfg.DefaultWorkdir
 		if args.Workdir != "" {
 			validDir, err := validatePathInWorkspace(args.Workdir)
 			if err != nil {
@@ -944,7 +1029,7 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 		if strings.TrimSpace(args.Command) == "" {
 			return errResult("command tidak boleh kosong")
 		}
-		workdir := "/root/ymusic"
+		workdir := cfg.DefaultWorkdir
 		if args.Workdir != "" {
 			workdir = filepath.Clean(args.Workdir)
 		}
@@ -1016,7 +1101,12 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"mrasxnet-mcp","version":"1.1.0"}`))
+		resp, _ := json.Marshal(map[string]string{
+			"status":  "ok",
+			"service": cfg.ServerName,
+			"version": "1.2.0",
+		})
+		_, _ = w.Write(resp)
 		return
 	}
 
@@ -1052,8 +1142,8 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 				},
 			},
 			"serverInfo": map[string]interface{}{
-				"name":    "mrasxnet-openwrt-mcp",
-				"version": "1.1.0",
+				"name":    cfg.ServerName,
+				"version": "1.2.0",
 			},
 		})
 
@@ -1121,7 +1211,7 @@ func main() {
 		IdleTimeout:       90 * time.Second,
 	}
 
-	log.Printf("MrAsxNet MCP Server v1.1.0 berjalan di %s (Workspace: %v)", cfg.ListenAddr, cfg.AllowedDirs)
+	log.Printf("%s v1.2.0 berjalan di %s (Workspace: %v, Default: %s)", cfg.ServerName, cfg.ListenAddr, cfg.AllowedDirs, cfg.DefaultWorkdir)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
