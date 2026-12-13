@@ -1,47 +1,42 @@
-name: Build OpenWrt ARM64 Binary
+
+name: Build & Release Multi-Arch MCP Server
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
+    tags: [ 'v*' ]
   workflow_dispatch:
 
 permissions:
   contents: write
 
 jobs:
-  build-arm64:
+  build-release:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Go
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
 
-      - name: Build static binary for linux/arm64
-        env:
-          CGO_ENABLED: "0"
-          GOOS: linux
-          GOARCH: arm64
+      - name: Compile static binaries for OpenWrt & Linux
         run: |
-          go build -ldflags="-s -w" -o mcp-server .
-          sha256sum mcp-server > mcp-server.sha256
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o dist/mcp-server-linux-arm64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o dist/mcp-server-linux-amd64 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -ldflags="-s -w" -o dist/mcp-server-linux-armv7 .
+          CGO_ENABLED=0 GOOS=linux GOARCH=mipsle GOMIPS=softfloat go build -ldflags="-s -w" -o dist/mcp-server-linux-mipsle .
+          # Alias kompatibilitas mundur untuk ARM64
+          cp dist/mcp-server-linux-arm64 dist/mcp-server
 
-      - name: Upload Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: mcp-server-linux-arm64
-          path: |
-            mcp-server
-            mcp-server.sha256
-
-      - name: Publish Latest Release
+      - name: Publish to GitHub Release (latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: Latest Build
-          files: |
-            mcp-server
-            mcp-server.sha256
+          name: Latest Release (${{ github.sha }})
+          prerelease: false
+          files: dist/*
+          
