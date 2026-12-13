@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -10,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,8 +69,8 @@ func loadConfig() Config {
 		TelegramToken:   getEnv("TELEGRAM_BOT_TOKEN", ""),
 		TelegramChatID:  chatID,
 		ApprovalTimeout: 60 * time.Second,
-		CommandTimeout:  30 * time.Second,
-		MaxOutputChars:  12000,
+		CommandTimeout:  45 * time.Second,
+		MaxOutputChars:  7500, // Lebih hemat token agar konteks LobeChat tetap cepat
 	}
 }
 
@@ -135,7 +138,6 @@ func validatePathInWorkspace(rawPath string) (string, error) {
 		return "", errors.New("path harus berupa path absolut (misal /root/ymusic/HANDOFF.md)")
 	}
 
-	// Evaluasi symlink jika target atau parent-nya sudah ada
 	evalTarget := cleaned
 	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
 		evalTarget = resolved
@@ -173,13 +175,12 @@ func sanitizedEnv() []string {
 	return clean
 }
 
-// Whitelist perintah baca/dev rutin yang tidak mengubah konfigurasi sistem inti
+// Whitelist perintah baca/dev rutin (git commit & push DIKUNCI ke Telegram approval)
 func isSafeCommand(cmd string) (bool, string) {
 	trimmed := strings.TrimSpace(cmd)
 	if trimmed == "" {
 		return false, "perintah kosong"
 	}
-	// Blokir chaining atau subshell berbahaya pada safe command
 	dangerousTokens := []string{";", "&&", "||", "`", "$(", ">", "<", "\n", "\r"}
 	for _, tok := range dangerousTokens {
 		if strings.Contains(trimmed, tok) {
@@ -197,14 +198,15 @@ func isSafeCommand(cmd string) (bool, string) {
 		if len(fields) < 2 {
 			return false, "subcommand git diperlukan"
 		}
+		// Sengaja hanya izinkan operasi baca & staging; commit/push wajib approval fisik via Telegram
 		allowedGit := map[string]bool{
 			"status": true, "diff": true, "log": true, "branch": true,
-			"show": true, "rev-parse": true, "add": true, "commit": true,
+			"show": true, "rev-parse": true, "add": true,
 		}
 		if allowedGit[fields[1]] {
 			return true, ""
 		}
-		return false, fmt.Sprintf("git %s memerlukan approval via run_privileged_command", fields[1])
+		return false, fmt.Sprintf("git %s memerlukan approval via run_privileged_command setelah uji fisik selesai", fields[1])
 	case "docker":
 		if len(fields) >= 2 && (fields[1] == "ps" || fields[1] == "logs" || fields[1] == "stats" || fields[1] == "inspect") {
 			return true, ""
@@ -214,7 +216,7 @@ func isSafeCommand(cmd string) (bool, string) {
 		if len(fields) >= 2 && fields[1] == "/root/bin/handoff.py" {
 			return true, ""
 		}
-		return false, "eksekusi script python bebas memerlukan run_privileged_command"
+		return false, "gunakan tool run_project_check untuk py_compile/test, atau run_privileged_command"
 	default:
 		return false, fmt.Sprintf("perintah '%s' tidak ada dalam whitelist aman; gunakan run_privileged_command", bin)
 	}
@@ -226,7 +228,7 @@ func truncateOutput(s string) string {
 	}
 	half := cfg.MaxOutputChars / 2
 	omitted := len(s) - cfg.MaxOutputChars
-	return s[:half] + fmt.Sprintf("\n\n... [%d karakter dipotong untuk menjaga batas konteks LLM] ...\n\n", omitted) + s[len(s)-half:]
+	return s[:half] + fmt.Sprintf("\n\n... [%d karakter dipotong untuk menjaga kecepatan & batas konteks LLM] ...\n\n", omitted) + s[len(s)-half:]
 }
 
 func runShell(ctx context.Context, command, workdir string) (string, int) {
@@ -250,7 +252,7 @@ func runShell(ctx context.Context, command, workdir string) (string, int) {
 		if errors.As(err, &exitErr) {
 			exitCode = exitErr.ExitCode()
 		} else if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
-			return truncateOutput(combined.String()) + "\n[ERROR: Command timeout melebihi 30 detik]", 124
+			return truncateOutput(combined.String()) + "\n[ERROR: Command timeout]", 124
 		} else {
 			return fmt.Sprintf("[ERROR eksekusi]: %v\n%s", err, truncateOutput(combined.String())), 1
 		}
@@ -261,6 +263,138 @@ func runShell(ctx context.Context, command, workdir string) (string, int) {
 		out = "(tidak ada output)"
 	}
 	return out, exitCode
+}
+
+// ============================================================================
+// NATIVE GO HELPERS (CEPAT TANPA SPAWN SHELL BERULANG)
+// ============================================================================
+
+func nativeSearchProject(rootDir, query string, isRegex bool, extFilter string, maxResults int) (string, error) {
+	if maxResults <= 0 || maxResults > 80 {
+		maxResults = 40
+	}
+
+	var re *regexp.Regexp
+	var err error
+	if isRegex {
+		re, err = regexp.Compile(query)
+		if err != nil {
+			return "", fmt.Errorf("regex tidak valid: %w", err)
+		}
+	}
+
+	skipDirs := map[string]bool{
+		".git": true, "__pycache__": true, "node_modules": true, ".venv": true, "venv": true,
+	}
+
+	var results []string
+	truncated := false
+
+	err = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if skipDirs[d.Name()] {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if extFilter != "" && !strings.HasSuffix(d.Name(), extFilter) {
+			return nil
+		}
+
+		info, infoErr := d.Info()
+		if infoErr != nil || info.Size() > 512*1024 { // Lewati file biner/log raksasa >512KB
+			return nil
+		}
+
+		f, openErr := os.Open(path)
+		if openErr != nil {
+			return nil
+		}
+		defer f.Close()
+
+		scanner := bufio.NewScanner(f)
+		lineNum := 0
+		for scanner.Scan() {
+			lineNum++
+			line := scanner.Text()
+			if strings.ContainsRune(line, '\x00') { // Lewati file biner
+				break
+			}
+
+			matched := false
+			if isRegex {
+				matched = re.MatchString(line)
+			} else {
+				matched = strings.Contains(line, query)
+			}
+
+			if matched {
+				rel, _ := filepath.Rel(rootDir, path)
+				trimmedLine := strings.TrimSpace(line)
+				if len(trimmedLine) > 160 {
+					trimmedLine = trimmedLine[:160] + "..."
+				}
+				results = append(results, fmt.Sprintf("%s:%d: %s", rel, lineNum, trimmedLine))
+				if len(results) >= maxResults {
+					truncated = true
+					return fs.SkipAll
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.SkipAll) {
+		return "", err
+	}
+
+	if len(results) == 0 {
+		return fmt.Sprintf("Tidak ditemukan kecocokan untuk %q di %s", query, rootDir), nil
+	}
+
+	header := fmt.Sprintf("Ditemukan %d hasil di %s", len(results), rootDir)
+	if truncated {
+		header += fmt.Sprintf(" (dibatasi %d baris teratas agar hemat token)", maxResults)
+	}
+	return header + ":\n" + strings.Join(results, "\n"), nil
+}
+
+func runProjectCheckNative(ctx context.Context, projectDir, checkType, targetFile string) (string, int) {
+	switch checkType {
+	case "syntax":
+		if targetFile != "" {
+			validFile, err := validatePathInWorkspace(targetFile)
+			if err != nil {
+				return err.Error(), 1
+			}
+			cmd := fmt.Sprintf("python3 -m py_compile %q && echo 'SYNTAX_OK: %s'", validFile, validFile)
+			return runShell(ctx, cmd, projectDir)
+		}
+		cmd := "find . -maxdepth 3 -name '*.py' ! -path './.git/*' -exec python3 -m py_compile {} + && echo 'ALL_PYTHON_SYNTAX_OK'"
+		return runShell(ctx, cmd, projectDir)
+
+	case "smoke":
+		smokeScript := filepath.Join(projectDir, "test_smoke.sh")
+		if _, err := os.Stat(smokeScript); err != nil {
+			return fmt.Sprintf("Skrip %s tidak ditemukan di proyek ini.", smokeScript), 1
+		}
+		// Jalankan smoke test dan ringkas baris hasil Pass/Fail sesuai aturan Tubify
+		cmd := "bash ./test_smoke.sh 2>&1 | grep -E 'Pass:|Fail:|❌|✅|TOTAL|pass|fail' || true"
+		return runShell(ctx, cmd, projectDir)
+
+	case "unit":
+		testsDir := filepath.Join(projectDir, "tests")
+		if _, err := os.Stat(testsDir); err != nil {
+			return fmt.Sprintf("Direktori %s tidak ditemukan.", testsDir), 1
+		}
+		cmd := "python3 -m unittest discover -s tests -v"
+		return runShell(ctx, cmd, projectDir)
+
+	default:
+		return "check_type harus salah satu dari: 'syntax', 'smoke', atau 'unit'", 1
+	}
 }
 
 // ============================================================================
@@ -346,7 +480,6 @@ func startTelegramPoller() {
 			}
 
 			cb := u.CallbackQuery
-			// Pastikan hanya pemilik chat ID sah yang bisa menyetujui
 			if cb.From.ID != cfg.TelegramChatID {
 				_, _ = tgAPICall("answerCallbackQuery", map[string]interface{}{
 					"callback_query_id": cb.ID,
@@ -468,14 +601,14 @@ func escapeMarkdown(s string) string {
 }
 
 // ============================================================================
-// IMPLEMENTASI 4 TOOL MCP
+// IMPLEMENTASI 6 TOOL MCP (TEROPTIMASI)
 // ============================================================================
 
 func getToolDefinitions() []ToolDefinition {
 	return []ToolDefinition{
 		{
 			Name:        "read_project_file",
-			Description: "Membaca isi file proyek di dalam workspace yang diizinkan (misal /root/ymusic atau /root/bt-receiver). Mendukung pembacaan rentang baris agar hemat token.",
+			Description: "Membaca isi file proyek di workspace (/root/ymusic atau /root/bt-receiver). WAJIB gunakan start_line & end_line untuk file besar (>250 baris) agar cepat dan hemat token.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -485,19 +618,45 @@ func getToolDefinitions() []ToolDefinition {
 					},
 					"start_line": map[string]interface{}{
 						"type":        "integer",
-						"description": "Baris awal mulai dari 1 (opsional)",
+						"description": "Baris awal mulai dari 1 (sangat disarankan untuk file besar)",
 					},
 					"end_line": map[string]interface{}{
 						"type":        "integer",
-						"description": "Baris akhir inklusif (opsional)",
+						"description": "Baris akhir inklusif",
 					},
 				},
 				"required": []string{"path"},
 			},
 		},
 		{
+			Name:        "search_project",
+			Description: "Mencari nama fungsi, variabel, route, atau teks di seluruh file proyek secara instan dalam satu panggilan tanpa perlu membaca file satu per satu.",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"query": map[string]interface{}{
+						"type":        "string",
+						"description": "Teks atau pola regex yang dicari (misal: '_AgentSession' atau '/api/bt/')",
+					},
+					"workdir": map[string]interface{}{
+						"type":        "string",
+						"description": "Direktori proyek (default: /root/ymusic)",
+					},
+					"is_regex": map[string]interface{}{
+						"type":        "boolean",
+						"description": "True jika query menggunakan regex (default: false)",
+					},
+					"ext": map[string]interface{}{
+						"type":        "string",
+						"description": "Filter akhiran file opsional (contoh: '.py', '.js', '.html')",
+					},
+				},
+				"required": []string{"query"},
+			},
+		},
+		{
 			Name:        "write_or_patch_file",
-			Description: "Menulis file baru, menimpa file, atau mengganti blok teks spesifik (search & replace) pada file di dalam workspace proyek yang diizinkan.",
+			Description: "Menulis file baru atau menerapkan patch (search & replace) pada file di workspace. Gunakan mode='patch' untuk mengedit sebagian kode agar jauh lebih cepat daripada overwrite.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -507,12 +666,8 @@ func getToolDefinitions() []ToolDefinition {
 					},
 					"mode": map[string]interface{}{
 						"type":        "string",
-						"enum":        []string{"overwrite", "patch"},
-						"description": "'overwrite' untuk menulis seluruh isi file, 'patch' untuk mengganti bagian old_text menjadi new_text",
-					},
-					"content": map[string]interface{}{
-						"type":        "string",
-						"description": "Isi file lengkap (wajib jika mode='overwrite')",
+						"enum":        []string{"patch", "overwrite"},
+						"description": "'patch' untuk mengganti blok old_text menjadi new_text, 'overwrite' untuk menulis seluruh isi file",
 					},
 					"old_text": map[string]interface{}{
 						"type":        "string",
@@ -522,13 +677,40 @@ func getToolDefinitions() []ToolDefinition {
 						"type":        "string",
 						"description": "Teks pengganti (wajib jika mode='patch')",
 					},
+					"content": map[string]interface{}{
+						"type":        "string",
+						"description": "Isi file lengkap (wajib jika mode='overwrite')",
+					},
 				},
 				"required": []string{"path", "mode"},
 			},
 		},
 		{
+			Name:        "run_project_check",
+			Description: "Menjalankan pengujian proyek secara otomatis tanpa perlu approval Telegram: 'syntax' (py_compile), 'smoke' (test_smoke.sh ringkas Pass/Fail), atau 'unit' (unittest tests/).",
+			InputSchema: map[string]interface{}{
+				"type": "object",
+				"properties": map[string]interface{}{
+					"check_type": map[string]interface{}{
+						"type":        "string",
+						"enum":        []string{"syntax", "smoke", "unit"},
+						"description": "Jenis pengecekan: 'syntax' untuk py_compile, 'smoke' untuk test_smoke.sh, 'unit' untuk unittest",
+					},
+					"workdir": map[string]interface{}{
+						"type":        "string",
+						"description": "Direktori proyek (default: /root/ymusic)",
+					},
+					"target_file": map[string]interface{}{
+						"type":        "string",
+						"description": "Path absolut file Python tertentu jika check_type='syntax' (opsional)",
+					},
+				},
+				"required": []string{"check_type"},
+			},
+		},
+		{
 			Name:        "run_safe_command",
-			Description: "Menjalankan perintah pengembangan rutin yang aman secara langsung (git status/diff/log/add/commit, docker logs/ps, ls, grep, find, dan python3 /root/bin/handoff.py).",
+			Description: "Menjalankan perintah baca/dev aman secara langsung (git status/diff/log/add, docker ps/logs, ls, free, ps, dan python3 /root/bin/handoff.py). Catatan: git commit & push wajib memakai run_privileged_command.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -546,7 +728,7 @@ func getToolDefinitions() []ToolDefinition {
 		},
 		{
 			Name:        "run_privileged_command",
-			Description: "Menjalankan perintah sistem, build/restart container Docker, manajemen service OpenWrt, atau skrip di luar whitelist. Akan menahan eksekusi hingga pemilik menekan tombol Izinkan di Telegram.",
+			Description: "Menjalankan perintah sistem, git commit/push, restart/rebuild container Docker, atau skrip di luar whitelist. Menahan eksekusi hingga pemilik menekan tombol Izinkan di Telegram.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -616,6 +798,34 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 		header := fmt.Sprintf("File: %s (Total %d baris)\n---\n", safePath, totalLines)
 		return okResult(truncateOutput(header + content))
 
+	case "search_project":
+		var args struct {
+			Query   string `json:"query"`
+			Workdir string `json:"workdir"`
+			IsRegex bool   `json:"is_regex"`
+			Ext     string `json:"ext"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			return errResult("Argumen JSON tidak valid: " + err.Error())
+		}
+		if strings.TrimSpace(args.Query) == "" {
+			return errResult("query tidak boleh kosong")
+		}
+		workdir := "/root/ymusic"
+		if args.Workdir != "" {
+			validDir, err := validatePathInWorkspace(args.Workdir)
+			if err != nil {
+				return errResult(err.Error())
+			}
+			workdir = validDir
+		}
+
+		out, err := nativeSearchProject(workdir, args.Query, args.IsRegex, args.Ext, 40)
+		if err != nil {
+			return errResult("Pencarian gagal: " + err.Error())
+		}
+		return okResult(truncateOutput(out))
+
 	case "write_or_patch_file":
 		var args struct {
 			Path    string `json:"path"`
@@ -653,7 +863,7 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 			original := string(raw)
 			count := strings.Count(original, args.OldText)
 			if count == 0 {
-				return errResult("old_text tidak ditemukan di dalam file. Baca ulang file terlebih dahulu agar konteks presisi.")
+				return errResult("old_text tidak ditemukan di dalam file. Gunakan search_project atau read_project_file terlebih dahulu.")
 			}
 			if count > 1 {
 				return errResult(fmt.Sprintf("old_text ditemukan %d kali (ambigu). Sertakan lebih banyak baris konteks di sekitar old_text.", count))
@@ -665,8 +875,33 @@ func executeTool(ctx context.Context, params ToolCallParams) ToolCallResult {
 			return okResult(fmt.Sprintf("Berhasil menerapkan patch pada %s", safePath))
 
 		default:
-			return errResult("Mode harus 'overwrite' atau 'patch'")
+			return errResult("Mode harus 'patch' atau 'overwrite'")
 		}
+
+	case "run_project_check":
+		var args struct {
+			CheckType  string `json:"check_type"`
+			Workdir    string `json:"workdir"`
+			TargetFile string `json:"target_file"`
+		}
+		if err := json.Unmarshal(params.Arguments, &args); err != nil {
+			return errResult("Argumen JSON tidak valid: " + err.Error())
+		}
+		workdir := "/root/ymusic"
+		if args.Workdir != "" {
+			validDir, err := validatePathInWorkspace(args.Workdir)
+			if err != nil {
+				return errResult(err.Error())
+			}
+			workdir = validDir
+		}
+
+		out, code := runProjectCheckNative(ctx, workdir, args.CheckType, args.TargetFile)
+		res := fmt.Sprintf("Check: %s\nExit Code: %d\nWorkdir: %s\nOutput:\n%s", args.CheckType, code, workdir, out)
+		if code != 0 {
+			return errResult(res)
+		}
+		return okResult(res)
 
 	case "run_safe_command":
 		var args struct {
@@ -765,7 +1000,6 @@ func authenticate(r *http.Request) bool {
 }
 
 func handleMCP(w http.ResponseWriter, r *http.Request) {
-	// CORS header untuk akses langsung dari browser client seperti LobeChat Web
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
 	w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id")
@@ -782,7 +1016,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 
 	if r.Method == http.MethodGet {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"status":"ok","service":"mrasxnet-mcp"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","service":"mrasxnet-mcp","version":"1.1.0"}`))
 		return
 	}
 
@@ -791,7 +1025,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024)) // batas payload 2MB
+	body, err := io.ReadAll(io.LimitReader(r.Body, 2*1024*1024))
 	if err != nil {
 		writeJSONRPCError(w, nil, -32700, "Gagal membaca body request")
 		return
@@ -803,7 +1037,6 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Notifikasi JSON-RPC tidak memiliki field "id" -> balas 202 Accepted tanpa body
 	if len(req.ID) == 0 || string(req.ID) == "null" {
 		w.WriteHeader(http.StatusAccepted)
 		return
@@ -820,7 +1053,7 @@ func handleMCP(w http.ResponseWriter, r *http.Request) {
 			},
 			"serverInfo": map[string]interface{}{
 				"name":    "mrasxnet-openwrt-mcp",
-				"version": "1.0.0",
+				"version": "1.1.0",
 			},
 		})
 
@@ -884,9 +1117,11 @@ func main() {
 		Addr:              cfg.ListenAddr,
 		Handler:           mux,
 		ReadHeaderTimeout: 10 * time.Second,
+		WriteTimeout:      120 * time.Second,
+		IdleTimeout:       90 * time.Second,
 	}
 
-	log.Printf("MrAsxNet MCP Server berjalan di %s (Workspace: %v)", cfg.ListenAddr, cfg.AllowedDirs)
+	log.Printf("MrAsxNet MCP Server v1.1.0 berjalan di %s (Workspace: %v)", cfg.ListenAddr, cfg.AllowedDirs)
 	if err := server.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
